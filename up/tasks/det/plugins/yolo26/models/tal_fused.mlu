@@ -1,0 +1,63 @@
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+namespace {
+// YOLO26s at 640: 80*80 + 40*40 + 20*20. Pad to 64 floats.
+constexpr int kAnchors = 8400, kPadded = 8448;
+__mlu_global__ void tal_candidates(const float *xy, const float *boxes,
+                                   const float *valid, float *mask, int rows, float eps) {
+    __nram__ float x[kPadded], y[kPadded], a[kPadded], b[kPadded], limit[kPadded], out[kPadded];
+    __bang_write_value(x, kPadded, 0.f);
+    __bang_write_value(y, kPadded, 0.f);
+    __memcpy(x, xy, kAnchors*sizeof(float), GDRAM2NRAM);
+    __memcpy(y, xy+kAnchors, kAnchors*sizeof(float), GDRAM2NRAM);
+    __bang_write_value(limit, kPadded, eps);
+    for (int row=taskId; row<rows; row+=taskDim) {
+        if (valid[row] != 0.f) {
+            const float *box = boxes + 4*row;
+            __bang_add_scalar(a, x, -box[0], kPadded);
+            __bang_add_scalar(b, y, -box[1], kPadded);
+            __bang_minimum(a, a, b, kPadded);
+            // Compare upper bounds via -(anchor - upper).
+            __bang_add_scalar(b, x, -box[2], kPadded);
+            __bang_mul_scalar(b, b, -1.f, kPadded);
+            __bang_minimum(a, a, b, kPadded);
+            __bang_add_scalar(b, y, -box[3], kPadded);
+            __bang_mul_scalar(b, b, -1.f, kPadded);
+            __bang_minimum(a, a, b, kPadded);
+            __bang_lt(out, limit, a, kPadded);
+        } else {
+            __bang_write_value(out, kPadded, 0.f);
+        }
+        __memcpy(mask+row*kAnchors, out, kAnchors*sizeof(float), NRAM2GDRAM);
+    }
+}
+
+__mlu_global__ void tal_selected(const int64_t *indices, const float *mask,
+                                float *selected, int rows, int k) {
+    __nram__ float out[kPadded], inside[kPadded];
+    __nram__ int64_t idx[16];
+    for (int row=taskId; row<rows; row+=taskDim) {
+        __memcpy(idx, indices+row*k, k*sizeof(int64_t), GDRAM2NRAM);
+        __memcpy(inside, mask+row*kAnchors, kAnchors*sizeof(float), GDRAM2NRAM);
+        __bang_write_value(out, kPadded, 0.f);
+        // topk returns distinct positions. Invalid rows already have a zero mask.
+        for (int j=0; j<k; ++j) {
+            const int pos = (int)idx[j];
+            out[pos] = inside[pos];
+        }
+        __memcpy(selected+row*kAnchors, out, kAnchors*sizeof(float), NRAM2GDRAM);
+    }
+}
+}
+extern "C" void candidates(const float *xy, const float *boxes, const float *valid,
+                           float *mask, int rows, float eps, cnrtQueue_t queue) {
+    cnrtDim3_t dim = {32,1,1};
+    tal_candidates<<<dim,cnrtFuncTypeBlock,queue>>>(xy,boxes,valid,mask,rows,eps);
+}
+extern "C" void selected(const int64_t *indices, const float *mask, float *out,
+                         int rows, int k, cnrtQueue_t queue) {
+    cnrtDim3_t dim = {32,1,1};
+    tal_selected<<<dim,cnrtFuncTypeBlock,queue>>>(indices,mask,out,rows,k);
+}

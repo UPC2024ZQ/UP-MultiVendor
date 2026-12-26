@@ -1,0 +1,6 @@
+experiment: efficiency
+recipe: /up-src/configs/det/detr/detr_r50.yaml
+platform: cambricon_mlu
+gpus: 4
+epochs: 2
+output: .

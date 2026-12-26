@@ -1,17 +1,31 @@
 """Official YOLO26 data and metric components driven by UP's own loops."""
 
 import json
+import os
 from copy import copy
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
 from up.data.metrics.base_evaluator import Metric
+from up.runtime import get_runtime
 from up.utils.env.dist_helper import env
 from up.utils.general.registry_factory import DATA_BUILDER_REGISTY
 
 from ..models.model import official_model
 from ..utils.source_helper import load_source
+from .classification import (
+    ClassificationDataset,
+    ClassificationValidator,
+    classification_data,
+)
+from .loader import (
+    ContiguousDistributedSampler,
+    InfiniteDataLoader,
+    master_first,
+    seed_worker,
+)
 
 
 class YOLO26Dataset:
@@ -34,13 +48,16 @@ class YOLO26Dataset:
             network.transforms = self.official.torch_transforms
 
     def begin_evaluation(self, model, device, amp, output_dir):
-        from ultralytics.models.yolo.classify import ClassificationValidator
-        from ultralytics.models.yolo.detect import DetectionValidator
-
+        self.original_dtype = None
         adapter = official_model(model)
         options = copy(self.args)
         options.half = bool(amp and device.type != "cpu")
-        cls = DetectionValidator if self.task == "detect" else ClassificationValidator
+        if self.task == "detect":
+            from ultralytics.models.yolo.detect import DetectionValidator
+
+            cls = DetectionValidator
+        else:
+            cls = ClassificationValidator
         # Only single-batch methods are reused. Never call Validator.__call__().
         self.validator = cls(self.loader, Path(output_dir), args=vars(options))
         self.validator.device, self.validator.data = device, self.data
@@ -53,12 +70,11 @@ class YOLO26Dataset:
         self.original_dtype = next(self.model.parameters()).dtype
         self.loss_components = None
         self.model.half() if options.half else self.model.float()
+        adapter.prepare_criterion()
 
-    def dump(self, output):
+    def update_metrics(self, output):
         validator = self.validator
         raw = output["official_predictions"]
-        if getattr(self.model, "criterion", None) is None:
-            self.model.criterion = self.model.init_criterion()
         # Official train-time validation computes criterion as well as predictions.
         # Keep this per-batch work even though it does not update the optimizer.
         components = self.model.loss(output, raw)[1].detach()
@@ -69,6 +85,10 @@ class YOLO26Dataset:
         )
         predictions = validator.postprocess(raw)
         validator.update_metrics(predictions, output)
+
+    def dump(self, output):
+        # Older runners dispatch streaming validators through dataset.dump().
+        self.update_metrics(output)
         return []
 
     def finish_evaluation(self):
@@ -80,7 +100,9 @@ class YOLO26Dataset:
             )
 
     def restore_evaluation_dtype(self):
-        self.model.to(dtype=self.original_dtype)
+        if self.original_dtype is not None:
+            self.model.to(dtype=self.original_dtype)
+            self.original_dtype = None
 
     def evaluate(self, res_file, results=None):
         validator = self.validator
@@ -91,13 +113,14 @@ class YOLO26Dataset:
             )
             for index, value in enumerate(components):
                 stats["val/component_" + str(index)] = float(value)
-        validator.finalize_metrics()
-        validator.print_results()
-        if self.task == "detect" and validator.args.save_json and validator.jdict:
-            output = validator.save_dir / "predictions.json"
-            with output.open("w", encoding="utf-8") as stream:
-                json.dump(validator.jdict, stream)
-            stats = validator.eval_json(stats)
+        if self.task == "detect":
+            validator.finalize_metrics()
+            validator.print_results()
+            if validator.args.save_json and validator.jdict:
+                output = validator.save_dir / "predictions.json"
+                with output.open("w", encoding="utf-8") as stream:
+                    json.dump(validator.jdict, stream)
+                stats = validator.eval_json(stats)
         # Official train-time Validator serializes metrics to five decimal places.
         # Its fitness, not an alternative metric, selects the best checkpoint.
         metric = Metric({key: round(float(value), 5) for key, value in stats.items()})
@@ -110,14 +133,9 @@ class YOLO26Loader:
         self.loader, self.dataset = loader, dataset
         self.batch_sampler = loader.batch_sampler
         self.batch_size = loader.batch_size
-        self.start_iter = 0
 
     def __iter__(self):
-        iterator = iter(self.loader)
-        for _ in range(self.start_iter % len(self.loader)):
-            next(iterator)
-        self.start_iter = 0
-        yield from iterator
+        yield from self.loader
 
     def get_epoch_size(self):
         return len(self.loader)
@@ -125,7 +143,6 @@ class YOLO26Loader:
     def set_start_iter(self, iteration):
         if iteration % len(self.loader):
             raise ValueError("Official YOLO26 resume requires an epoch boundary")
-        self.start_iter = iteration
 
     def set_epoch(self, epoch):
         if hasattr(self.loader.sampler, "set_epoch"):
@@ -142,23 +159,21 @@ class YOLO26DataBuilder:
 
     def build_dataloader(self):
         config = self.config
-        load_source(config["source"], config["package_sha256"])
-        from ultralytics.cfg import get_cfg
-        from ultralytics.data import build_dataloader, build_yolo_dataset
-        from ultralytics.data.dataset import ClassificationDataset
-        from ultralytics.data.utils import check_cls_dataset, check_det_dataset
-        from ultralytics.utils.torch_utils import torch_distributed_zero_first
-
-        args = get_cfg(overrides=config["recipe"])
+        args = SimpleNamespace(**config["recipe"])
         training = self.phase == "train"
         mode = "train" if training else "val"
-        data = (
-            check_det_dataset(config["data"], autodownload=False)
-            if args.task == "detect"
-            else check_cls_dataset(config["data"])
-        )
         batch = config[self.phase]["batch_size"]
-        with torch_distributed_zero_first(env.rank if env.distributed else -1):
+        if args.task == "detect":
+            load_source(config["source"], config["package_sha256"])
+            from ultralytics.cfg import get_cfg
+            from ultralytics.data import build_yolo_dataset
+            from ultralytics.data.utils import check_det_dataset
+
+            args = get_cfg(overrides=config["recipe"])
+            data = check_det_dataset(config["data"], autodownload=False)
+        else:
+            data = classification_data(config["data"])
+        with master_first():
             if args.task == "detect":
                 dataset = build_yolo_dataset(
                     args,
@@ -170,21 +185,42 @@ class YOLO26DataBuilder:
                     stride=32,
                 )
             else:
-                dataset = ClassificationDataset(
-                    data[mode], args=args, augment=training, prefix=mode
-                )
+                dataset = ClassificationDataset(data[mode], args=args, augment=training)
         # ClassificationTrainer omits shuffle= even for train-time validation,
         # so its fixed version uses build_dataloader's default True there.
         shuffle = (args.task == "classify" or training) and not getattr(
             dataset, "rect", False
         )
-        loader = build_dataloader(
+        runtime = get_runtime()
+        visible_devices = runtime.module.device_count()
+        workers = args.workers * (2 if args.task == "detect" and not training else 1)
+        workers = min((os.cpu_count() or 1) // max(visible_devices, 1), workers)
+        batch = min(batch, len(dataset))
+        sampler = None
+        if env.distributed:
+            sampler = (
+                torch.utils.data.DistributedSampler(dataset, shuffle=True)
+                if shuffle
+                else ContiguousDistributedSampler(dataset)
+            )
+        generator = torch.Generator()
+        generator.manual_seed(
+            6148914691236517205 + (env.rank if env.distributed else -1)
+        )
+        loader = InfiniteDataLoader(
             dataset,
-            batch,
-            args.workers * (2 if args.task == "detect" and not training else 1),
-            shuffle=shuffle,
-            rank=env.rank if env.distributed else -1,
-            drop_last=args.compile and training,
+            batch_size=batch,
+            shuffle=shuffle and sampler is None,
+            sampler=sampler,
+            num_workers=workers,
+            prefetch_factor=4 if workers else None,
+            pin_memory=runtime.dataloader_pin_memory,
+            collate_fn=getattr(dataset, "collate_fn", None),
+            worker_init_fn=seed_worker,
+            generator=generator,
+            drop_last=getattr(args, "compile", False)
+            and training
+            and len(dataset) % batch != 0,
         )
         wrapper = YOLO26Dataset(
             dataset, args.task, args, data, loader, training=training

@@ -2,6 +2,7 @@
 from collections.abc import Iterable
 
 # Import from third library
+import os
 import torch
 import torch.nn as nn
 import torch.utils.model_zoo as model_zoo
@@ -279,6 +280,16 @@ class DeformBasicBlock(nn.Module):
         return out
 
 
+def _norm_relu(norm, relu, x):
+    if (os.getenv("UP_MLU590_RESNET_HI") == "1" and x.device.type == "mlu"
+            and x.dtype == torch.float32 and type(norm) is nn.BatchNorm2d
+            and norm.training and norm.affine and norm.track_running_stats
+            and norm.momentum is not None and norm.weight.dtype == x.dtype):
+        from .mlu590.bn_relu import apply
+        return apply(norm, x)
+    return relu(norm(x))
+
+
 class Bottleneck(nn.Module):
     expansion = 4
 
@@ -340,12 +351,10 @@ class Bottleneck(nn.Module):
         residual = x
 
         out = self.conv1(x)
-        out = self.norm1(out)
-        out = self.relu(out)
+        out = _norm_relu(self.norm1, self.relu, out)
 
         out = self.conv2(out)
-        out = self.norm2(out)
-        out = self.relu(out)
+        out = _norm_relu(self.norm2, self.relu, out)
 
         out = self.conv3(out)
         out = self.norm3(out)

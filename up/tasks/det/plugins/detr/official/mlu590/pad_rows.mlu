@@ -1,0 +1,19 @@
+#include <bang.h>
+#include <cnrt.h>
+__mlu_global__ void detr_j_pad_rows(const unsigned char *mask, float *out,int rows,int heads,int width) {
+    constexpr int B=2048;
+    __nram__ unsigned char bits[B];
+    __nram__ unsigned int values[B];
+    for(int r=taskId;r<rows;r+=taskDim){
+        for(int k=0;k<width;k+=B){
+            int n=width-k<B?width-k:B;
+            __memcpy(bits,mask+(r/heads)*width+k,n,GDRAM2NRAM);
+            for(int x=0;x<n;++x)values[x]=bits[x]?0xff800000u:0u;
+            __memcpy(out+r*width+k,values,n*4,NRAM2GDRAM);
+        }
+    }
+}
+extern "C" void launch_pad(const unsigned char *mask,float *out,int rows,int heads,int width,cnrtQueue_t queue){
+    cnrtDim3_t grid={32,1,1};
+    detr_j_pad_rows<<<grid,cnrtFuncTypeBlock,queue>>>(mask,out,rows,heads,width);
+}

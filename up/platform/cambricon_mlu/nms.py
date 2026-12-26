@@ -21,9 +21,13 @@ def _native_nms_fp32(boxes, scores, threshold):
 
 def nms(boxes, scores, threshold):
     """Return same-device int64 indices into continuous xyxy boxes."""
-    if (os.getenv("UP_MLU_NATIVE_NMS") == "1"
-            and boxes.device.type == "mlu" and boxes.dtype == torch.float32
-            and scores.device == boxes.device and scores.dtype == torch.float32
-            and boxes.numel()):
+    if (
+        os.getenv("UP_MLU_NATIVE_NMS") == "1"
+        and boxes.device.type == "mlu"
+        and boxes.dtype == torch.float32
+        and scores.device == boxes.device
+        and scores.dtype == torch.float32
+        and boxes.numel()
+    ):
         return _native_nms_fp32(boxes, scores, threshold)
     return continuous_nms(boxes, scores, threshold)

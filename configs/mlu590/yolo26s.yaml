@@ -1,0 +1,8 @@
+experiment: efficiency
+recipe: /up-src/configs/det/yolo26/yolo26s.yaml
+platform: cambricon_mlu
+gpus: 4
+epochs: 2
+output: .
+mounts:
+  yolo11n.pt: /job/yolo11n.pt

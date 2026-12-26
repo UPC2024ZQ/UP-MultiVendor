@@ -15,6 +15,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from . import detr_g, detr_j
+
 
 class Transformer(nn.Module):
     def __init__(
@@ -65,8 +67,17 @@ class Transformer(nn.Module):
         bs, c, h, w = src.shape
         src = src.flatten(2).permute(2, 0, 1)
         pos_embed = pos_embed.flatten(2).permute(2, 0, 1)
-        query_embed = query_embed.unsqueeze(1).repeat(1, bs, 1)
+        # Reuse one sequence-major layout across the six attention layers.
+        fast = self.training and detr_g.enabled(src)
+        if fast:
+            src = src.contiguous()
+            pos_embed = pos_embed.contiguous()
+            query_embed = query_embed.unsqueeze(1).expand(-1, bs, -1)
+        else:
+            query_embed = query_embed.unsqueeze(1).repeat(1, bs, 1)
         mask = mask.flatten(1)
+        if fast and detr_g.shared_mask() and src.dtype==torch.float32 and mask.dtype==torch.bool and mask.device==src.device and not torch.is_autocast_enabled("mlu"):
+            mask = detr_j.pad_rows(mask,self.nhead)
 
         tgt = torch.zeros_like(query_embed)
         memory = self.encoder(src, src_key_padding_mask=mask, pos=pos_embed)
@@ -77,7 +88,10 @@ class Transformer(nn.Module):
             pos=pos_embed,
             query_pos=query_embed,
         )
-        return hs.transpose(1, 2), memory.permute(1, 2, 0).view(bs, c, h, w)
+        hs = hs.transpose(1, 2)
+        if fast:
+            hs = hs.contiguous()
+        return hs, memory.permute(1, 2, 0).view(bs, c, h, w)
 
 
 class TransformerEncoder(nn.Module):
@@ -195,13 +209,13 @@ class TransformerEncoderLayer(nn.Module):
         pos: Optional[Tensor] = None,
     ):
         q = k = self.with_pos_embed(src, pos)
-        src2 = self.self_attn(
+        src2 = detr_j.attention(self.self_attn,
             q, k, value=src, attn_mask=src_mask, key_padding_mask=src_key_padding_mask
         )[0]
-        src = src + self.dropout1(src2)
+        src = detr_g.dropadd(src, src2, self.dropout1)
         src = self.norm1(src)
         src2 = self.linear2(self.dropout(self.activation(self.linear1(src))))
-        src = src + self.dropout2(src2)
+        src = detr_g.dropadd(src, src2, self.dropout2)
         src = self.norm2(src)
         return src
 
@@ -214,13 +228,13 @@ class TransformerEncoderLayer(nn.Module):
     ):
         src2 = self.norm1(src)
         q = k = self.with_pos_embed(src2, pos)
-        src2 = self.self_attn(
+        src2 = detr_j.attention(self.self_attn,
             q, k, value=src2, attn_mask=src_mask, key_padding_mask=src_key_padding_mask
         )[0]
-        src = src + self.dropout1(src2)
+        src = detr_g.dropadd(src, src2, self.dropout1)
         src2 = self.norm2(src)
         src2 = self.linear2(self.dropout(self.activation(self.linear1(src2))))
-        src = src + self.dropout2(src2)
+        src = detr_g.dropadd(src, src2, self.dropout2)
         return src
 
     def forward(
@@ -281,19 +295,19 @@ class TransformerDecoderLayer(nn.Module):
         tgt2 = self.self_attn(
             q, k, value=tgt, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask
         )[0]
-        tgt = tgt + self.dropout1(tgt2)
+        tgt = detr_g.dropadd(tgt, tgt2, self.dropout1)
         tgt = self.norm1(tgt)
-        tgt2 = self.multihead_attn(
+        tgt2 = detr_j.attention(self.multihead_attn,
             query=self.with_pos_embed(tgt, query_pos),
             key=self.with_pos_embed(memory, pos),
             value=memory,
             attn_mask=memory_mask,
             key_padding_mask=memory_key_padding_mask,
         )[0]
-        tgt = tgt + self.dropout2(tgt2)
+        tgt = detr_g.dropadd(tgt, tgt2, self.dropout2)
         tgt = self.norm2(tgt)
         tgt2 = self.linear2(self.dropout(self.activation(self.linear1(tgt))))
-        tgt = tgt + self.dropout3(tgt2)
+        tgt = detr_g.dropadd(tgt, tgt2, self.dropout3)
         tgt = self.norm3(tgt)
         return tgt
 
@@ -313,19 +327,19 @@ class TransformerDecoderLayer(nn.Module):
         tgt2 = self.self_attn(
             q, k, value=tgt2, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask
         )[0]
-        tgt = tgt + self.dropout1(tgt2)
+        tgt = detr_g.dropadd(tgt, tgt2, self.dropout1)
         tgt2 = self.norm2(tgt)
-        tgt2 = self.multihead_attn(
+        tgt2 = detr_j.attention(self.multihead_attn,
             query=self.with_pos_embed(tgt2, query_pos),
             key=self.with_pos_embed(memory, pos),
             value=memory,
             attn_mask=memory_mask,
             key_padding_mask=memory_key_padding_mask,
         )[0]
-        tgt = tgt + self.dropout2(tgt2)
+        tgt = detr_g.dropadd(tgt, tgt2, self.dropout2)
         tgt2 = self.norm3(tgt)
         tgt2 = self.linear2(self.dropout(self.activation(self.linear1(tgt2))))
-        tgt = tgt + self.dropout3(tgt2)
+        tgt = detr_g.dropadd(tgt, tgt2, self.dropout3)
         return tgt
 
     def forward(

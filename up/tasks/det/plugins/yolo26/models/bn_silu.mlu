@@ -1,0 +1,43 @@
+#include <bang.h>
+#include <cnrt.h>
+namespace {
+constexpr int N=16384;
+__mlu_global__ void bn_silu(const half *x,const float *mean,const float *inv,
+    const float *weight,const float *bias,half *z,half *y,int size,int c) {
+    __nram__ float a[N], b[N], m[512], s[512], w[512], h[512];
+    __nram__ half tile[2][N], out[2][N], sig[N];
+    __memcpy(m,mean,4*c,GDRAM2NRAM);
+    __memcpy(s,inv,4*c,GDRAM2NRAM);
+    __memcpy(w,weight,4*c,GDRAM2NRAM);
+    __memcpy(h,bias,4*c,GDRAM2NRAM);
+    int j=0;
+    if(taskId*N>=size) return;
+    __memcpy_async(tile[0],x+taskId*N,2*((size-taskId*N<N)?size-taskId*N:N),GDRAM2NRAM);
+    for(int i=taskId*N;i<size;i+=taskDim*N,j^=1){
+        __sync();
+        int next=i+taskDim*N;
+        if(next<size) __memcpy_async(tile[j^1],x+next,2*((size-next<N)?size-next:N),GDRAM2NRAM);
+        half *t=tile[j];
+        int n=(size-i<N)?size-i:N;
+
+        __bang_half2float(a,t,n);
+        __bang_cycle_sub(a,a,m,n,c);
+        __bang_cycle_mul(a,a,s,n,c);
+        __bang_cycle_mul(a,a,w,n,c);
+        __bang_cycle_add(a,a,h,n,c);
+        __bang_float2half_rn(t,a,n);
+        __sync_compute();
+        __memcpy_async(z+i,t,2*n,NRAM2GDRAM);
+        __bang_active_sigmoid(sig,t,n);
+        __bang_mul(out[j],sig,t,n);
+        __sync_compute();
+        __memcpy_async(y+i,out[j],2*n,NRAM2GDRAM);
+    }
+    __sync();
+}
+}
+extern "C" void forward(const half *x,const float *mean,const float *inv,const float *weight,
+    const float *bias,half *z,half *y,int size,int c,cnrtQueue_t queue){
+    cnrtDim3_t dim={32,1,1};
+    bn_silu<<<dim,cnrtFuncTypeBlock,queue>>>(x,mean,inv,weight,bias,z,y,size,c);
+}

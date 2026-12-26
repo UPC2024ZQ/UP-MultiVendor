@@ -6,3 +6,6 @@
 *.toml text eol=lf
 # Preserve the original native source bytes, including existing mixed line endings.
 up/extensions/csrc/** -text
+# These upstream files are stored with CRLF in Git.
+up/tasks/det/models/utils/assigner.py -text
+up/utils/general/vis_helper.py -text

@@ -21,7 +21,7 @@ def _corners(boxes):
 
 def _inside_xy(points, boxes):
     local = _local_xy(points - boxes[..., :2], boxes[..., 6])
-    return (local.abs() < boxes[..., 3:5] / 2 + .01).all(-1)
+    return (local.abs() < boxes[..., 3:5] / 2 + 0.01).all(-1)
 
 
 def _next_vertex(vertices):
@@ -44,17 +44,20 @@ def _pair_overlap(a, b):
     t, u = _cross(delta, bv) / safe_den, _cross(delta, av) / safe_den
     crossing = (den != 0) & (t > 0) & (t < 1) & (u > 0) & (u < 1)
     cuts = (ap + t.unsqueeze(-1) * av).flatten(-3, -2)
-    points = torch.cat((ac.expand(-1, len(b), -1, -1),
-                        bc.expand(len(a), -1, -1, -1), cuts), dim=-2)
+    points = torch.cat(
+        (ac.expand(-1, len(b), -1, -1), bc.expand(len(a), -1, -1, -1), cuts), dim=-2
+    )
     valid = torch.cat((valid_a, valid_b, crossing.flatten(-2)), dim=-1)
-    center = points.masked_fill(~valid.unsqueeze(-1), 0).sum(-2) / valid.sum(-1, keepdim=True).clamp_min(1)
+    center = points.masked_fill(~valid.unsqueeze(-1), 0).sum(-2) / valid.sum(
+        -1, keepdim=True
+    ).clamp_min(1)
     points = points - center.unsqueeze(-2)
     x, y = points.unbind(-1)
     order = torch.atan2(y, x).masked_fill(~valid, float("inf")).argsort(dim=-1)
     points = points.gather(-2, order.unsqueeze(-1).expand_as(points))
     keep = valid.gather(-1, order)
     points = torch.where(keep.unsqueeze(-1), points, points[..., :1, :])
-    area = _cross(points, _next_vertex(points)).sum(-1).abs() * .5
+    area = _cross(points, _next_vertex(points)).sum(-1).abs() * 0.5
     return area.masked_fill(valid.sum(-1) < 3, 0)
 
 
@@ -63,8 +66,13 @@ def _bev_overlap(a, b):
     if not len(a) or not len(b):
         return a.new_zeros((len(a), len(b)))
     # Bound the per-tile storage for the intersection candidates.
-    return torch.cat([torch.cat([_pair_overlap(rows, cols) for cols in b.split(64)], dim=1)
-                      for rows in a.split(64)], dim=0)
+    return torch.cat(
+        [
+            torch.cat([_pair_overlap(rows, cols) for cols in b.split(64)], dim=1)
+            for rows in a.split(64)
+        ],
+        dim=0,
+    )
 
 
 def _area(boxes):
@@ -79,10 +87,14 @@ def bev_iou(boxes_a, boxes_b):
 
 
 def iou3d(boxes_a, boxes_b):
-    below = torch.maximum((boxes_a[:, 2] - boxes_a[:, 5] / 2)[:, None],
-                          (boxes_b[:, 2] - boxes_b[:, 5] / 2)[None, :])
-    above = torch.minimum((boxes_a[:, 2] + boxes_a[:, 5] / 2)[:, None],
-                          (boxes_b[:, 2] + boxes_b[:, 5] / 2)[None, :])
+    below = torch.maximum(
+        (boxes_a[:, 2] - boxes_a[:, 5] / 2)[:, None],
+        (boxes_b[:, 2] - boxes_b[:, 5] / 2)[None, :],
+    )
+    above = torch.minimum(
+        (boxes_a[:, 2] + boxes_a[:, 5] / 2)[:, None],
+        (boxes_b[:, 2] + boxes_b[:, 5] / 2)[None, :],
+    )
     inter = _bev_overlap(boxes_a, boxes_b) * (above - below).clamp_min(0)
     vol_a = _area(boxes_a) * boxes_a[:, 5]
     vol_b = _area(boxes_b) * boxes_b[:, 5]
@@ -122,8 +134,9 @@ def _local_points(points, boxes):
     delta = points[..., None, :, :] - boxes[..., :, None, :3]
     local = _local_xy(delta[..., :2], boxes[..., :, None, 6])
     half = boxes[..., :, None, 3:6] / 2
-    inside = ((local.abs() < half[..., :2] + 1e-5).all(-1)
-              & (delta[..., 2].abs() <= half[..., 2]))
+    inside = (local.abs() < half[..., :2] + 1e-5).all(-1) & (
+        delta[..., 2].abs() <= half[..., 2]
+    )
     return torch.cat((local, delta[..., 2:3]), dim=-1), inside
 
 
@@ -133,7 +146,7 @@ def points_in_boxes(points, boxes):
     num_boxes = boxes.shape[1]
     result = points.new_full((batch, count), -1, dtype=torch.int32)
     for start in range(0, num_boxes, 32):
-        _, inside = _local_points(points, boxes[:, start:start + 32])
+        _, inside = _local_points(points, boxes[:, start : start + 32])
         hit, index = inside.int().max(dim=1)
         result = torch.where((result < 0) & hit.bool(), index.int() + start, result)
     return result
@@ -149,7 +162,11 @@ def roiaware(rois, pts, pts_feature, out_size, max_pts_each_voxel, pool_method):
     capacity = max_pts_each_voxel - 1
     empty = pts_feature[:0].sum().expand(voxels, channels)
     if not len(rois) or not len(pts) or capacity <= 0:
-        return empty.unsqueeze(0).expand(len(rois), -1, -1).reshape(len(rois), nx, ny, nz, channels)
+        return (
+            empty.unsqueeze(0)
+            .expand(len(rois), -1, -1)
+            .reshape(len(rois), nx, ny, nz, channels)
+        )
 
     size = pts.new_tensor([nx, ny, nz])
     point_idx = torch.arange(len(pts), device=pts.device)
@@ -164,7 +181,9 @@ def roiaware(rois, pts, pts_feature, out_size, max_pts_each_voxel, pool_method):
             order = (voxel * len(pts) + selected).argsort()
             voxel, selected = voxel[order], selected[order]
             index = torch.arange(len(voxel), device=pts.device)
-            starts = torch.cat((index[:1], torch.where(voxel[1:] != voxel[:-1], index[1:], 0)))
+            starts = torch.cat(
+                (index[:1], torch.where(voxel[1:] != voxel[:-1], index[1:], 0))
+            )
             rank = index - starts.cummax(0).values
             valid = rank < capacity
             voxel, rank, selected = voxel[valid], rank[valid], selected[valid]
@@ -175,7 +194,9 @@ def roiaware(rois, pts, pts_feature, out_size, max_pts_each_voxel, pool_method):
         if pool_method == "avg":
             values = pts_feature[selected]
             sums = pts_feature.new_zeros((voxels, channels)).index_add(0, voxel, values)
-            counts = pts_feature.new_zeros(voxels).index_add(0, voxel, torch.ones_like(voxel, dtype=pts_feature.dtype))
+            counts = pts_feature.new_zeros(voxels).index_add(
+                0, voxel, torch.ones_like(voxel, dtype=pts_feature.dtype)
+            )
             output.append(sums / counts.clamp_min(1)[:, None])
         else:
             # Avoid scatter max tie gradients. Slots are in the original point order.
@@ -190,14 +211,18 @@ def roiaware(rois, pts, pts_feature, out_size, max_pts_each_voxel, pool_method):
 
 
 def roipoint(points, point_features, boxes3d, pool_extra_width, num_sampled_points=512):
-    if torch.is_grad_enabled() and any(t.requires_grad for t in (points, point_features, boxes3d)):
+    if torch.is_grad_enabled() and any(
+        t.requires_grad for t in (points, point_features, boxes3d)
+    ):
         raise NotImplementedError("UP RoIPointPool3d does not support backward")
     batch, count, _ = points.shape
     num_boxes = boxes3d.shape[1]
     channels = point_features.shape[-1]
     if not count or not num_boxes:
-        return (points.new_zeros((batch, num_boxes, num_sampled_points, channels + 3)),
-                points.new_ones((batch, num_boxes), dtype=torch.int32))
+        return (
+            points.new_zeros((batch, num_boxes, num_sampled_points, channels + 3)),
+            points.new_ones((batch, num_boxes), dtype=torch.int32),
+        )
 
     boxes = boxes3d.clone()
     boxes[..., 3:6] += boxes.new_tensor(pool_extra_width)
@@ -206,7 +231,9 @@ def roipoint(points, point_features, boxes3d, pool_extra_width, num_sampled_poin
     # First points in input order, cyclically repeated for short ROIs.
     sorted_indices = torch.where(inside, point_index, count).sort(dim=-1).values
     valid_count = inside.sum(-1)
-    positions = torch.arange(num_sampled_points, device=points.device) % valid_count.clamp_min(1).unsqueeze(-1)
+    positions = torch.arange(
+        num_sampled_points, device=points.device
+    ) % valid_count.clamp_min(1).unsqueeze(-1)
     sampled = sorted_indices.gather(-1, positions).clamp_max(count - 1)
     features = torch.cat((points, point_features), dim=-1)
     pooled = features[torch.arange(batch, device=points.device)[:, None, None], sampled]

@@ -1,7 +1,6 @@
 import copy
 import json
 import os
-import shutil
 import time
 from collections import defaultdict
 
@@ -9,7 +8,7 @@ import torch.optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from up.data.metrics.base_evaluator import Metric
-from up.runtime import setup_runtime
+from up.runtime import get_runtime
 from up.runtime.state import evaluation_mode
 from up.utils.env.analysis_utils import get_memory_info
 from up.utils.env.dist_helper import barrier, env, gather_pk
@@ -57,11 +56,9 @@ class BaseRunner(object):
         self._tik = time.time()
         self.training = training
         self._temporaries = defaultdict(float)
-        config = copy.deepcopy(config)
         self.config = self.upgrade_config(config)
         validate_model_coordinates(self.config)
-        # Runner 只持有已选运行时，训练、验证和输入迁移都从这里取得设备能力。
-        self.runtime = setup_runtime(self.config)
+        self.runtime = get_runtime()
         self.set_default_cfg()
         # Official-model adapters use the same loop, with explicit update timing.
         # Existing UP recipes leave this empty and retain their original order.
@@ -100,10 +97,19 @@ class BaseRunner(object):
             ]
             if len(checks) != 1:
                 raise ValueError("amp_check requires exactly one model AMP check")
-            checked = checks[0]() if env.is_master() else False
-            flag = torch.tensor(int(checked), device=self.device, dtype=torch.int32)
+            amp_error = None
+            checked = 0
+            if env.is_master():
+                try:
+                    checked = int(checks[0]())
+                except Exception as error:
+                    amp_error = error
+                    checked = -1
+            flag = torch.tensor(checked, device=self.device, dtype=torch.int32)
             if env.distributed:
                 torch.distributed.broadcast(flag, src=0)
+            if flag.item() < 0:
+                raise RuntimeError("Model AMP check failed on rank 0") from amp_error
             enabled = bool(flag.item())
         if enabled:
             if self.backend == "dist":
@@ -111,6 +117,7 @@ class BaseRunner(object):
                 self.scaler = self.runtime.amp.GradScaler(enabled=True)
             self.fp16 = True
             FP16_FLAG.fp16 = True
+        self.runtime.configure_amp(self.fp16)
 
     def save_running_cfg(self):
         self.saver.save_model_arch(self.model)
@@ -337,8 +344,9 @@ class BaseRunner(object):
             self._initial_rng = rng_snapshot(self.runtime)
         logger.info(f"world size:{env.world_size}")
 
-    def resume_model(self):
-        ckpt = self.saver.load_pretrain_or_resume()
+    def resume_model(self, ckpt=None):
+        if ckpt is None:
+            ckpt = self.saver.load_pretrain_or_resume()
         load_target = self.model.module if isinstance(self.model, DDP) else self.model
         if self.execution and ckpt["model"]:
             load_target.load_state_dict(ckpt["model"], strict=True)
@@ -505,6 +513,11 @@ class BaseRunner(object):
                     loader.batch_sampler.set_start_iter(self.start_iter)
 
     def wrap_dist_model(self):
+        self._mlu590_channels_last = (
+            os.getenv("UP_MLU590_RESNET_HI") == "1" and torch.device(self.device).type == "mlu"
+        )
+        if self._mlu590_channels_last:
+            self.model.to(memory_format=torch.channels_last)
         if env.distributed:
             if self.backend == "dist":
                 # 单进程直接执行模型，多进程的梯度同步交给 PyTorch DDP。
@@ -532,11 +545,27 @@ class BaseRunner(object):
             self.save(auto_save="latest", lns=False)
 
     def train(self):
+        if os.getenv("UP_MLU590_MFU_DIR") and torch.device(self.device).type == "mlu":
+            from .mlu590_measure import measure
+            return measure(self, self._train_loop)
+        return self._train_loop()
+
+    def _train_loop(self):
         self._hooks("before_train")
         self.model.to(self.device).train()
         if self.execution:
             self.optimizer.zero_grad()
-        for iter_idx in range(self.start_iter, self.max_iter):
+        end_iter = self.max_iter
+        run_epochs = self.config["trainer"].get("run_epochs")
+        if run_epochs is not None:
+            if type(run_epochs) is not int or run_epochs < 1:
+                raise ValueError("trainer.run_epochs must be a positive integer")
+            end_iter = self.start_iter + run_epochs * self.train_epoch_size
+            if end_iter > self.max_iter:
+                raise ValueError(
+                    "trainer.run_epochs exceeds the remaining training schedule"
+                )
+        for iter_idx in range(self.start_iter, end_iter):
             self._batch_in_progress = True
             if self.execution and iter_idx % self.train_epoch_size == 0:
                 loader = self.data_loaders["train"]
@@ -547,6 +576,7 @@ class BaseRunner(object):
                     self.lr_scheduler.step()
             if self.execution and hasattr(self.lr_scheduler, "before_batch"):
                 self.lr_scheduler.before_batch(iter_idx)
+            self._hooks("before_train_step", iter_idx)
             batch = self.get_batch("train")
             loss = self.forward_train(batch)
             self.backward(loss)
@@ -564,6 +594,7 @@ class BaseRunner(object):
                     if self.execution.get("scheduler_interval") == "epoch_end":
                         self.lr_scheduler.step()
                     self._hooks("after_epoch", (iter_idx + 1) // self.train_epoch_size)
+            self._hooks("after_train_step", iter_idx)
             # Keep cur_iter on the current batch through validation/save hooks.
             # The checkpoint writes the next batch explicitly below.
             if self.is_test(iter_idx):
@@ -596,9 +627,19 @@ class BaseRunner(object):
         self._hooks("after_train")
 
     @torch.no_grad()
+    def predict_batches(self, consume):
+        """Send each validation batch output on this rank to consume(output)."""
+        self.model.to(self.device)
+        ema_model = self.ema.model if self.ema is not None else None
+        with evaluation_mode(self.model, ema_model):
+            self._evaluating_batches = True
+            try:
+                for _ in range(self.data_loaders["test"].get_epoch_size()):
+                    consume(self.forward_eval(self.get_batch("test")))
+            finally:
+                self._evaluating_batches = False
+
     def _inference(self):
-        self.model.to(self.device).eval()
-        self._evaluating_batches = True
         test_loader = self.data_loaders["test"]
         all_results_list = []
         test_resume = (hasattr(test_loader.dataset, "test_resume")) and (
@@ -609,21 +650,16 @@ class BaseRunner(object):
                 "If you want to resume your test results files, \
                 you must always inference it with memory_friendly_infer=True"
             )
+        dump = test_loader.dataset.dump
         if self.memory_friendly_infer:
-            writer = self._prepare_writer(resume=test_resume)
-        try:
-            for _ in range(test_loader.get_epoch_size()):
-                batch = self.get_batch("test")
-                output = self.forward_eval(batch)
-                dump_results = test_loader.dataset.dump(output)
-                if self.memory_friendly_infer:
-                    self._results2disk(dump_results, writer)
-                else:
-                    all_results_list.append(dump_results)
-        finally:
-            self._evaluating_batches = False
-            if self.memory_friendly_infer:
-                writer.close()
+            with self._prepare_writer(resume=test_resume) as writer:
+                self.predict_batches(
+                    lambda output: self._results2disk(dump(output), writer)
+                )
+        elif getattr(test_loader.dataset, "metrics_in_place", False):
+            self.predict_batches(dump)
+        else:
+            self.predict_batches(lambda output: all_results_list.append(dump(output)))
         barrier()
         if getattr(test_loader.dataset, "metrics_in_place", False):
             return None
@@ -691,20 +727,17 @@ class BaseRunner(object):
         if env.is_master():
             if self.memory_friendly_infer:
                 res_file = self.merge_results()
-            else:
+            elif all_device_results_list is not None:
                 if not self.config["saver"].get("save_result", False):
                     return res_file, all_device_results_list
-                shutil.rmtree(self.results_dir, ignore_errors=True)
                 os.makedirs(self.results_dir, exist_ok=True)
                 res_file = os.path.join(self.results_dir, "results.txt")
                 logger.info(f"saving inference results into {res_file}")
-                writer = open(res_file, "w")
-                for device_list in all_device_results_list:
-                    for results in device_list:
-                        for item in results:
-                            print(json.dumps(item), file=writer)
-                            writer.flush()
-                writer.close()
+                with open(res_file, "w", encoding="utf-8") as writer:
+                    for device_list in all_device_results_list:
+                        for results in device_list:
+                            for item in results:
+                                print(json.dumps(item), file=writer)
                 with open(
                     os.path.join(self.results_dir, "inference_process.log"), "w"
                 ) as f:
@@ -732,7 +765,14 @@ class BaseRunner(object):
                     else self.execution.get("eval_half", False),
                     self.results_dir,
                 )
-            res_file, all_device_results_list = self.inference()
+            if getattr(dataset, "metrics_in_place", False) and hasattr(
+                dataset, "update_metrics"
+            ):
+                self.predict_batches(dataset.update_metrics)
+                barrier()
+                res_file, all_device_results_list = None, None
+            else:
+                res_file, all_device_results_list = self.inference()
             if hasattr(dataset, "finish_evaluation"):
                 dataset.finish_evaluation()
         finally:
@@ -740,22 +780,15 @@ class BaseRunner(object):
                 dataset.restore_evaluation_dtype()
         if env.is_master():
             logger.info("begin evaluate")
-            metrics = self.data_loaders["test"].dataset.evaluate(
-                res_file, all_device_results_list
-            )
+            metrics = dataset.evaluate(res_file, all_device_results_list)
             try:
                 logger.info(json.dumps(metrics, indent=2))
-            except BaseException:
+            except (TypeError, ValueError):
                 logger.warning("metrics type is incompatible for display")
         else:
             metrics = Metric({})
         barrier()
-        try:
-            self._hooks("after_eval", metrics)
-        except BaseException:
-            if self.execution:
-                raise
-            logger.warning("metrics type is incompatible for hook")
+        self._hooks("after_eval", metrics)
         self.set_cur_eval_iter()
         return metrics
 
@@ -821,6 +854,9 @@ class BaseRunner(object):
         return False
 
     def forward_train(self, batch):
+        if getattr(self, "_mlu590_channels_last", False):
+            key = "img" if "img" in batch else "image"
+            batch[key] = batch[key].contiguous(memory_format=torch.channels_last)
         assert self.model.training
         self._hooks("before_forward", self.cur_iter, batch)
         loss, output = self.forward(batch, return_output=True)

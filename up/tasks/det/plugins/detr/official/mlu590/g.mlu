@@ -1,0 +1,66 @@
+#include <bang.h>
+#include <cnrt.h>
+namespace {
+constexpr int N=8192;
+#include "affine.h"
+// op 0: frozen affine + optional residual + ReLU, 1: its backward
+// op 2,3: dropout + residual and backward using framework RNG
+template<int op>
+__mlu_global__ void detr_g(const float *x,const float *other,const float *scale,
+ const float *bias,float *y,float *skip_grad,int size,int c,int plane,float prob) {
+ __nram__ float a[2][N],b[2][N],u[N],zero[N],s[2048],h[2048];
+ if(op<2){
+  __memcpy(s,scale,c*4,GDRAM2NRAM);
+  if(op==0) __memcpy(h,bias,c*4,GDRAM2NRAM);
+ }
+ __bang_write_value(zero,N,op>=2?prob:0.f);
+ const int chunks=plane?(plane+N-1)/N:0;
+ const int count=plane?size/plane*chunks:(size+N-1)/N;
+ int t=0;
+ for(int k=taskId;k<count;k+=taskDim,t^=1){
+  int row=plane?k/chunks:0, off=plane?(k%chunks)*N:k*N;
+  int i=row*plane+off, rem=(plane?plane:size)-off;
+  int n=rem<N?rem:N, m=(n+63)/64*64;
+  __sync();
+  __memcpy_async(a[t],x+i,n*4,GDRAM2NRAM);
+  if(other) __memcpy_async(b[t],other+i,n*4,GDRAM2NRAM);
+  __sync();
+  if(op==0){
+   if(plane){
+    __bang_mul_scalar(a[t],a[t],s[row%c],m);
+    __bang_add_scalar(a[t],a[t],h[row%c],m);
+   }else{
+    __bang_cycle_mul(a[t],a[t],s,m,c);
+    __bang_cycle_add(a[t],a[t],h,m,c);
+   }
+   if(other) __bang_add(a[t],a[t],b[t],m);
+   __bang_maximum(a[t],a[t],zero,m);
+  }else if(op==1){
+   __bang_lt(u,zero,b[t],m);
+   __bang_mul(b[t],a[t],u,m);
+   if(plane) __bang_mul_scalar(a[t],b[t],s[row%c],m);
+   else __bang_cycle_mul(a[t],b[t],s,m,c);
+  }else{
+   __bang_lt(u,zero,b[t],m);
+   __bang_mul(a[t],a[t],u,m);
+   __bang_mul_scalar(a[t],a[t],1.f/(1.f-prob),m);
+   if(op==2){
+    __memcpy(b[t],scale+i,n*4,GDRAM2NRAM);
+    __bang_add(a[t],a[t],b[t],m);
+   }
+  }
+  __sync_compute();
+  __memcpy_async(y+i,a[t],n*4,NRAM2GDRAM);
+  if(skip_grad) __memcpy_async(skip_grad+i,b[t],n*4,NRAM2GDRAM);
+ }
+ __sync();
+}
+}
+extern "C" void launch(int op,const float*x,const float*other,const float*scale,const float*bias,
+ float*y,float*skip,int size,int c,int plane,float p,cnrtQueue_t q){
+ cnrtDim3_t dim={32,1,1};
+ #define CALL(i) case i: detr_g<i><<<dim,cnrtFuncTypeBlock,q>>>(x,other,scale,bias,y,skip,size,c,plane,p);break
+ if(op==0) detr_i<0><<<dim,cnrtFuncTypeBlock,q>>>(x,other,scale,bias,y,skip,size,c,plane,p);
+ else if(op==1) detr_i<1><<<dim,cnrtFuncTypeBlock,q>>>(x,other,scale,bias,y,skip,size,c,plane,p);
+ else switch(op){CALL(2);CALL(3);}
+}

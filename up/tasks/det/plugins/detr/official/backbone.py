@@ -9,6 +9,7 @@ from torch import nn
 from torchvision.models._utils import IntermediateLayerGetter
 
 from .misc import NestedTensor
+from . import detr_g
 
 
 class FrozenBatchNorm2d(torch.nn.Module):
@@ -89,7 +90,10 @@ class BackboneBase(nn.Module):
         self.num_channels = num_channels
 
     def forward(self, tensor_list: NestedTensor):
-        xs = self.body(tensor_list.tensors)
+        if self.training and detr_g.enabled(tensor_list.tensors):
+            xs = detr_g.body_forward(self.body, tensor_list.tensors)
+        else:
+            xs = self.body(tensor_list.tensors)
         out: Dict[str, NestedTensor] = {}
         for name, x in xs.items():
             m = tensor_list.mask

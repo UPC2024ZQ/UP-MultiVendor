@@ -1,45 +1,53 @@
 """Cambricon MLU runtime entry selected by runtime.platform=cambricon_mlu."""
 
+import warnings
+
+import torch
+
 from up.runtime.backend import RuntimeBackend
 
 
 class Backend(RuntimeBackend):
-    """Keep compatible torch.mlu services and override SDK differences here.
+    """Use torch_mlu for device management and CNCL for collectives."""
 
-    The parent imports torch_mlu when this backend is selected, exposes
-    torch.mlu as module, and selects CNCL. See README.md for device checks.
-    """
-
-    # set_device(local_rank) binds a visible logical MLU before CNCL starts.
-    # Adapt module in __init__ only for SDK signature differences. Memory
-    # counters use bytes and RNG state must round-trip in the same SDK.
-    #
-    # Override the amp property if required by the installed torch_mlu.
-    # Preserve autocast(enabled=...), GradScaler overflow and saved state.
-    #
-    # Implement configure_dnn(options=None, legacy_nocudnn=None) only for
-    # verified CNNL policies. Keep a clear error for unsupported options.
-    #
-    # Override sync_batch_norm(...) if the Torch ABI is incompatible. Keep
-    # the caller's CNCL group, running statistics and input/affine gradients.
+    @property
+    def dataloader_pin_memory(self):
+        return False
 
     def configure_dnn(self, options=None, legacy_nocudnn=None):
         """Apply the supported CNNL and MLU matmul policies."""
         options = dict(options or {})
-        supported = {'deterministic', 'allow_tf32'}
+        supported = {"benchmark", "deterministic", "allow_tf32", "conv_allow_tf32"}
         if legacy_nocudnn or set(options) - supported:
-            raise NotImplementedError(
-                'MLU runtime supports CNNL deterministic and allow_tf32 policies')
+            raise NotImplementedError("Unsupported MLU runtime.dnn option")
         if any(type(value) is not bool for value in options.values()):
-            raise ValueError('MLU runtime DNN options must be boolean')
+            raise ValueError("MLU runtime DNN options must be boolean")
         if not options:
             return
 
-        import torch
+        if options.get("benchmark"):
+            warnings.warn(
+                "CNNL selects convolution algorithms internally; "
+                "runtime.dnn.benchmark=True has no effect on MLU590.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
-        if 'deterministic' in options:
-            torch.backends.cnnl.deterministic = options['deterministic']
-        if 'allow_tf32' in options:
-            enabled = options['allow_tf32']
-            torch.backends.cnnl.allow_tf32 = enabled
-            torch.backends.mlu.matmul.allow_tf32 = enabled
+        if "deterministic" in options:
+            torch.backends.cnnl.deterministic = options["deterministic"]
+        if "allow_tf32" in options:
+            torch.backends.mlu.matmul.allow_tf32 = options["allow_tf32"]
+        convolution = options.get("conv_allow_tf32", options.get("allow_tf32"))
+        if convolution is not None:
+            torch.backends.cnnl.allow_tf32 = convolution
+
+    def dnn_state(self):
+        return {
+            "deterministic": torch.backends.cnnl.deterministic,
+            "cnnl_tf32": torch.backends.cnnl.allow_tf32,
+            "matmul_tf32": torch.backends.mlu.matmul.allow_tf32,
+        }
+
+    def configure_determinism(self, enabled):
+        super().configure_determinism(enabled)
+        self.configure_dnn({"deterministic": enabled})

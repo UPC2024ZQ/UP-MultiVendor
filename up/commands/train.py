@@ -10,6 +10,7 @@ import torch.multiprocessing as mp
 from up.runtime import setup_runtime
 from up.utils.env.dist_helper import finalize, gpu_check, setup_distributed
 from up.utils.env.launch import launch
+from up.utils.general.cfg_helper import merge_opts_into_cfg
 from up.utils.general.global_flag import DIST_BACKEND
 from up.utils.general.registry_factory import RUNNER_REGISTRY, SUBCOMMAND_REGISTRY
 from up.utils.general.user_analysis_helper import send_info
@@ -125,47 +126,33 @@ class Train(Subcommand):
 def main(args):
     if args.test_gpu:
         gpu_check()
+    cfg = args.training_config
+    phase = "eval" if args.evaluate else args.phase
+    runner_cfg = cfg.setdefault("runtime", {}).setdefault("runner", {})
+    runner_type = runner_cfg.setdefault("type", "base")
+    kwargs = runner_cfg.setdefault("kwargs", {})
+    send_info(cfg, phase)
+    kwargs["training"] = not args.evaluate
+    try:
+        runner = RUNNER_REGISTRY.get(runner_type)(cfg, **kwargs)
+        {"train": runner.train, "eval": runner.evaluate}[phase]()
+    finally:
+        finalize()
+
+
+def _main(args):
+    DIST_BACKEND.backend = args.backend
     cfg = load_yaml(args.config, args.cfg_type)
-    # dist 选择 PyTorch 执行路径，只有实际 world_size > 1 时 Runner 才包装 DDP。
     cfg["args"] = {
         "ddp": args.backend == "dist",
         "config_path": args.config,
         "nocudnn": args.nocudnn,
         "display": args.display,
         "no_running_config": args.no_running_config,
-        "opts": args.opts,
     }
-    train_phase = args.phase
-    cfg["runtime"] = cfg.setdefault("runtime", {})
-    runner_cfg = cfg["runtime"].get("runner", {})
-    runner_cfg["type"] = runner_cfg.get("type", "base")
-    runner_cfg["kwargs"] = runner_cfg.get("kwargs", {})
-    cfg["runtime"]["runner"] = runner_cfg
-    training = True
-    if args.evaluate:
-        training = False
-        train_phase = "eval"
-    send_info(cfg, train_phase)
-    runner_cfg["kwargs"]["training"] = training
-    runner = RUNNER_REGISTRY.get(runner_cfg["type"])(cfg, **runner_cfg["kwargs"])
-    train_func = {"train": runner.train, "eval": runner.evaluate}
-    # 训练内验证和 --evaluate 共用同一 Runner 和设备选择。
-
-    train_func[train_phase]()
-    finalize()
-
-
-def _main(args):
-    DIST_BACKEND.backend = args.backend
-    # 先合并 --opts 选定厂商，再把相同选择交给启动器和各个工作进程。
-    runtime = setup_runtime(
-        load_yaml(args.config, args.cfg_type), args.opts, purpose="training"
-    )
-    args.purpose = "training"
-    args.platform = runtime.platform
-    if runtime.platform != "nvidia":
-        # 非 NVIDIA SDK 使用新解释器进程初始化，避免继承父进程的设备状态。
-        args.fork_method = "spawn"
+    args.training_config = merge_opts_into_cfg(args.opts, cfg)
+    runtime = setup_runtime(args.training_config)
+    args.fork_method = runtime.required_start_method or args.fork_method
     if args.launch == "pytorch":
         launch(
             main,

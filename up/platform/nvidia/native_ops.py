@@ -1,15 +1,27 @@
-"""NVIDIA 参考绑定；我们维护此文件，其他厂商负责人按同名方法查原实现。
-
-参数和梯度契约见 up/platform/native.py；此处继续调用原 UP Python 包装与
-C++/CUDA，其他厂商不要加载本文件指向的 NVIDIA 二进制。
-"""
+"""通过 UP 的 Python 包装调用 NVIDIA C++/CUDA 算子。"""
 
 from torch.autograd import Function
 
 from up.platform.native import NativeOps as Contract
 
 
+def load_binary():
+    from torch import _utils_internal
+
+    from up.extensions.ext import import_binary
+
+    if getattr(_utils_internal, "USE_MACA", False):
+        raise RuntimeError("NVIDIA native kernels require NVIDIA PyTorch")
+    return import_binary("nvidia", "up.extensions._C", fallback="up_extensions._C")
+
+
 class NativeOps(Contract):
+    @staticmethod
+    def nms(boxes, scores, threshold):
+        from torchvision.ops import nms
+
+        return nms(boxes, scores, threshold)
+
     def roi_align(
         self,
         features,
